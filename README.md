@@ -1,3 +1,3 @@
 # ML-LAB4
 pip install torchvision
-pip install seaborn
+//pip install seaborn
