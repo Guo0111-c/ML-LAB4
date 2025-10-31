@@ -1,0 +1,339 @@
+import os, random, csv, time
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torchvision import datasets, transforms
+from torch.utils.data import DataLoader, random_split
+import matplotlib
+matplotlib.use("Agg")  # headless-safe
+import matplotlib.pyplot as plt
+from sklearn.metrics import confusion_matrix
+import seaborn as sns
+
+
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+SAVE_DIR = "./"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+print("="*80)
+print("TASK 1: Comparing Shallow MLP vs Deep MLP (equal parameter budget)")
+print("="*80)
+
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize((0.1307,), (0.3081,))
+])
+
+train_ds = datasets.MNIST(root='./data', train=True, transform=transform, download=True)
+test_ds  = datasets.MNIST(root='./data', train=False, transform=transform, download=True)
+
+BATCH = 64
+num_workers = 2 if os.name != "nt" else 0  # safer on Windows
+train_loader = DataLoader(train_ds, batch_size=BATCH, shuffle=True,
+                          num_workers=num_workers, pin_memory=(DEVICE.type=="cuda"))
+test_loader  = DataLoader(test_ds,  batch_size=BATCH, shuffle=False,
+                          num_workers=num_workers, pin_memory=(DEVICE.type=="cuda"))
+
+class ShallowMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(28*28, 32),
+            nn.ReLU(),
+            nn.Linear(32, 10),
+            nn.LogSoftmax(dim=1)
+        )
+    def forward(self, x):
+        return self.net(x)
+
+class DeepMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(28*28, 31), nn.ReLU(),
+            nn.Linear(31, 20),    nn.ReLU(),
+            nn.Linear(20, 15),    nn.ReLU(),
+            nn.Linear(15, 10),
+            nn.LogSoftmax(dim=1)
+        )
+    def forward(self, x):
+        return self.net(x)
+
+def count_params(m):
+    return sum(p.numel() for p in m.parameters())
+
+shallow_model = ShallowMLP().to(DEVICE)
+deep_model    = DeepMLP().to(DEVICE)
+
+shallow_params = count_params(shallow_model)
+deep_params    = count_params(deep_model)
+print(f"\nShallow MLP parameters: {shallow_params}")
+print(f"Deep MLP parameters:    {deep_params}")
+print(f"Difference: {deep_params - shallow_params} "
+      f"({100*(deep_params-shallow_params)/shallow_params:.2f}%)\n")
+
+
+def train_one_epoch(model, loader, criterion, optimizer):
+    model.train()
+    total_loss, correct, n = 0.0, 0, 0
+    for x, y in loader:
+        x, y = x.to(DEVICE), y.to(DEVICE)
+        optimizer.zero_grad()
+        out = model(x)
+        loss = criterion(out, y)
+        loss.backward()
+        optimizer.step()
+        total_loss += loss.item()
+        pred = out.argmax(1)
+        correct += (pred == y).sum().item()
+        n += y.size(0)
+    return total_loss / len(loader), 100.0 * correct / n
+
+@torch.no_grad()
+def evaluate(model, loader, criterion):
+    model.eval()
+    total_loss, correct, n = 0.0, 0, 0
+    for x, y in loader:
+        x, y = x.to(DEVICE), y.to(DEVICE)
+        out = model(x)
+        total_loss += criterion(out, y).item()
+        pred = out.argmax(1)
+        correct += (pred == y).sum().item()
+        n += y.size(0)
+    return total_loss / len(loader), 100.0 * correct / n
+
+
+EPOCHS = 20
+def run_training(model, train_loader, test_loader, lr=0.01, momentum=0.0):
+    criterion = nn.NLLLoss()
+    optimizer = optim.SGD(model.parameters(), lr=lr, momentum=momentum)
+    train_losses, train_accs = [], []
+    for ep in range(1, EPOCHS+1):
+        tl, ta = train_one_epoch(model, train_loader, criterion, optimizer)
+        vl, va = evaluate(model, test_loader, criterion)  
+        train_losses.append(tl)
+        train_accs.append(ta)
+        print(f"Epoch {ep:02d}/{EPOCHS} | train loss {tl:.4f}, train acc {ta:6.2f}% | quick test acc {va:6.2f}%")
+    test_loss, test_acc = evaluate(model, test_loader, criterion)
+    return train_losses, train_accs, test_loss, test_acc
+
+print("Training Shallow MLP...")
+sh_train_losses, sh_train_accs, sh_test_loss, sh_test_acc = run_training(
+    shallow_model, train_loader, test_loader, lr=0.01
+)
+
+print("\nTraining Deep MLP (equal params)...")
+dp_train_losses, dp_train_accs, dp_test_loss, dp_test_acc = run_training(
+    deep_model, train_loader, test_loader, lr=0.01
+)
+
+plt.figure(figsize=(12,5))
+plt.subplot(1,2,1)
+plt.plot(sh_train_losses, label='Shallow MLP', marker='o', markersize=4)
+plt.plot(dp_train_losses, label='Deep MLP (equal params)', marker='s', markersize=4)
+plt.xlabel('Epoch'); plt.ylabel('Training Loss'); plt.title('Training Loss Comparison')
+plt.legend(); plt.grid(True, alpha=0.3)
+
+plt.subplot(1,2,2)
+plt.bar(['Shallow', 'Deep (equal)'], [sh_test_acc, dp_test_acc])
+plt.ylabel('Test Accuracy (%)'); plt.title('Test Accuracy Comparison'); plt.ylim([0, 100])
+for i, v in enumerate([sh_test_acc, dp_test_acc]):
+    plt.text(i, v + 1, f'{v:.2f}%', ha='center', fontweight='bold')
+plt.tight_layout()
+plt.savefig(os.path.join(SAVE_DIR, 'task1_comparison.png'), dpi=300, bbox_inches='tight')
+print(f"\nTask 1 figure saved to {os.path.join(SAVE_DIR,'task1_comparison.png')}")
+
+
+base_model_class = DeepMLP
+
+print("\n" + "="*80)
+print("TASK 2: Hyperparameter Tuning (on Deep MLP – equal params)")
+print("="*80)
+
+
+full_train = datasets.MNIST(root='./data', train=True, transform=transform, download=True)
+train_sz = int(0.8 * len(full_train))
+val_sz   = len(full_train) - train_sz
+train_split, val_split = random_split(full_train, [train_sz, val_sz],
+                                      generator=torch.Generator().manual_seed(SEED))
+
+print(f"\nDataset splits:")
+print(f"  Train: {len(train_split)}")
+print(f"  Val:   {len(val_split)}")
+print(f"  Test:  {len(test_ds)}\n")
+
+batch_sizes    = [32, 64, 128]         
+learning_rates = [0.005, 0.01, 0.02]  
+EPOCHS_HP = 10
+
+def make_loader(ds, bs, shuffle):
+    return DataLoader(ds, batch_size=bs, shuffle=shuffle,
+                      num_workers=num_workers, pin_memory=(DEVICE.type=="cuda"))
+
+results = {}
+train_losses_all = {}
+val_losses_all   = {}
+
+criterion_hp = nn.NLLLoss()
+
+def train_val(model, train_loader, val_loader, lr):
+    optimizer = optim.SGD(model.parameters(), lr=lr)  
+    tr_losses, va_losses = [], []
+    for ep in range(1, EPOCHS_HP+1):
+        tl, _ = train_one_epoch(model, train_loader, criterion_hp, optimizer)
+        vl, va = evaluate(model, val_loader,   criterion_hp)
+        tr_losses.append(tl); va_losses.append(vl)
+        print(f"  Epoch {ep:02d}/{EPOCHS_HP}: Train Loss {tl:.4f} | Val Loss {vl:.4f} | Val Acc {va:.2f}%")
+    return tr_losses, va_losses
+
+for bs in batch_sizes:
+    for lr in learning_rates:
+        print(f"{'='*60}\nTraining with batch_size={bs}, learning_rate={lr}\n{'='*60}")
+        tl = make_loader(train_split, bs, True)
+        vl = make_loader(val_split,   bs, False)
+        te = make_loader(test_ds,     bs, False)
+
+        model_hp = base_model_class().to(DEVICE)
+        tr_curve, va_curve = train_val(model_hp, tl, vl, lr)
+
+
+        val_loss, val_acc = evaluate(model_hp, vl, criterion_hp)
+        test_loss, test_acc = evaluate(model_hp, te, criterion_hp)
+
+        key = f'bs{bs}_lr{lr}'
+        results[key] = dict(model=model_hp, batch_size=bs, learning_rate=lr,
+                            val_accuracy=val_acc, test_accuracy=test_acc,
+                            test_loss=test_loss)
+        train_losses_all[key] = tr_curve
+        val_losses_all[key]   = va_curve
+
+
+best_key = max(results, key=lambda k: results[k]['val_accuracy'])
+best = results[best_key]
+best_model = best['model']
+best_bs = best['batch_size']
+best_lr = best['learning_rate']
+
+print(f"\n{'='*60}")
+print(f"BEST MODEL: batch_size={best_bs}, learning_rate={best_lr}")
+print(f"Validation Accuracy: {best['val_accuracy']:.2f}%")
+print(f"Test Accuracy:       {best['test_accuracy']:.2f}%")
+print(f"{'='*60}\n")
+
+csv_path = os.path.join(SAVE_DIR, "results_summary.csv")
+with open(csv_path, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["batch_size","learning_rate","val_accuracy","test_accuracy","test_loss"])
+    for k,v in results.items():
+        w.writerow([v['batch_size'], v['learning_rate'], f"{v['val_accuracy']:.2f}",
+                    f"{v['test_accuracy']:.2f}", f"{v['test_loss']:.4f}"])
+torch.save(best_model.state_dict(), os.path.join(SAVE_DIR, "best_model.pt"))
+print(f"Saved results CSV -> {csv_path}")
+print(f"Saved best model   -> {os.path.join(SAVE_DIR, 'best_model.pt')}")
+
+
+fig, axes = plt.subplots(len(batch_sizes), len(learning_rates), figsize=(15, 12))
+fig.suptitle('Training & Validation Loss Curves (Deep MLP equal params)', fontsize=16)
+for i, bs in enumerate(batch_sizes):
+    for j, lr in enumerate(learning_rates):
+        key = f'bs{bs}_lr{lr}'
+        ax = axes[i, j]
+        ax.plot(train_losses_all[key], label='Train Loss', marker='o', markersize=3)
+        ax.plot(val_losses_all[key],   label='Val Loss',   marker='s', markersize=3)
+        ax.set_title(f'BS={bs}, LR={lr}')
+        ax.set_xlabel('Epoch'); ax.set_ylabel('Loss'); ax.grid(True, alpha=0.3)
+        if key == best_key:
+            for spine in ax.spines.values():
+                spine.set_edgecolor('red'); spine.set_linewidth(3)
+        if i==0 and j==0:
+            ax.legend()
+plt.tight_layout(rect=[0,0,1,0.96])
+plt.savefig(os.path.join(SAVE_DIR, 'task2_loss_curves.png'), dpi=300, bbox_inches='tight')
+print(f"Loss curves saved to {os.path.join(SAVE_DIR,'task2_loss_curves.png')}")
+
+
+best_test_loader = DataLoader(test_ds, batch_size=best_bs, shuffle=False,
+                              num_workers=num_workers, pin_memory=(DEVICE.type=="cuda"))
+all_preds, all_targets = [], []
+best_model.eval()
+with torch.no_grad():
+    for x, y in best_test_loader:
+        x = x.to(DEVICE)
+        out = best_model(x)
+        pred = out.argmax(1).cpu().numpy()
+        all_preds.extend(pred)
+        all_targets.extend(y.numpy())
+
+cm = confusion_matrix(all_targets, all_preds)
+plt.figure(figsize=(12,10))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=range(10), yticklabels=range(10))
+plt.title(f'Confusion Matrix – Best Model (BS={best_bs}, LR={best_lr})', fontsize=14)
+plt.xlabel('Predicted'); plt.ylabel('True')
+plt.savefig(os.path.join(SAVE_DIR, 'task2_confusion_matrix.png'), dpi=300, bbox_inches='tight')
+print(f"Confusion matrix saved to {os.path.join(SAVE_DIR,'task2_confusion_matrix.png')}")
+
+
+print("\nConfusion Matrix Interpretation:")
+print("-"*60)
+for i in range(10):
+    total = np.sum(cm[i, :]); correct = cm[i, i]
+    acc = 100.0 * correct / total if total > 0 else 0.0
+    mis = [(j, cm[i, j]) for j in range(10) if j != i and cm[i, j] > 0]
+    mis.sort(key=lambda x: x[1], reverse=True)
+    top3 = ", ".join([f"{count}× as {digit}" for digit, count in mis[:3]]) if mis else "—"
+    print(f"Digit {i}: {correct}/{total} correct ({acc:.2f}%), most common errors: {top3}")
+
+
+print("\nFinding misclassified examples...")
+mis_examples = []
+with torch.no_grad():
+    for x, y in best_test_loader:
+        out = best_model(x.to(DEVICE))
+        pred = out.argmax(1).cpu()
+        probs = torch.exp(out.cpu())
+        for k in range(y.size(0)):
+            if pred[k].item() != y[k].item():
+                mis_examples.append((x[k].squeeze().numpy(), y[k].item(), pred[k].item(), probs[k][pred[k]].item()))
+            if len(mis_examples) >= 20:
+                break
+        if len(mis_examples) >= 20:
+            break
+
+fig, axes = plt.subplots(4,5, figsize=(15, 12))
+fig.suptitle('Examples of Misclassified Digits by Best Model', fontsize=16)
+for idx, ax in enumerate(axes.flat):
+    if idx < len(mis_examples):
+        img, t, p, conf = mis_examples[idx]
+        ax.imshow(img, cmap='gray')
+        ax.set_title(f'True: {t}, Pred: {p}\nConf: {conf:.2f}', fontsize=10, color='red')
+        ax.axis('off')
+    else:
+        ax.axis('off')
+plt.tight_layout(rect=[0,0,1,0.96])
+plt.savefig(os.path.join(SAVE_DIR, 'task2_misclassified_examples.png'), dpi=300, bbox_inches='tight')
+print(f"Misclassified examples saved to {os.path.join(SAVE_DIR,'task2_misclassified_examples.png')}")
+
+print("\n" + "="*80)
+print("ALL TASKS COMPLETE!")
+print("="*80)
+print("Files generated:")
+print("  Task 1:")
+print("    - task1_comparison.png")
+print("  Task 2:")
+print("    - task2_loss_curves.png")
+print("    - task2_confusion_matrix.png")
+print("    - task2_misclassified_examples.png")
+print("    - results_summary.csv")
+print("    - best_model.pt")
+print("="*80)
